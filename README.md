@@ -208,7 +208,9 @@ Every script has comments at the top explaining its part of the flow.
 
 ## 8. Use it with another API and database
 
-1. `config/pilot.env`: set `API_URL` to the real API, `DB_URL` to a **read-only** user, and `LOCAL_API=0`. In CI, put the password in a `PGPASSWORD` secret, not in the file. Environment values override the file.
+**Full step-by-step guide: [docs/INTEGRATE-YOUR-API.md](docs/INTEGRATE-YOUR-API.md)**. In short:
+
+1. `config/pilot.env`: set `API_URL` to the real API, `SPEC_URL` to its OpenAPI spec (URL or file), `DB_URL` to a **read-only** user, and `LOCAL_API=0`. In CI, put the password in a `PGPASSWORD` secret, not in the file. Environment values override the file.
 2. `config/test-values.sql`: one query per test value, written for your tables.
 3. `config/test-environment.md`: list the same variable names.
 4. `db_check.py`: change `SLOT_SQL` and `check_call()` ("expected answer from the database") to fit your tables and response.

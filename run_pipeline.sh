@@ -76,11 +76,13 @@ if [[ "$LOCAL_API" == "1" ]]; then
 fi
 
 # ── Step 2 ─ API spec ───────────────────────────────────────────────────────────────
-# Download the OpenAPI spec from the running API and rewrite its "servers" entry to API_URL,
+# Get the OpenAPI spec (SPEC_URL: a URL, or a local file path) and rewrite its "servers" entry to API_URL,
 # so the tests kane-cli designs call the right host. test-environment.md is ingested with the spec
 # (it tells kane-cli to use {{variables}}); context.md is read on every test run.
 step "2. Get the API spec"
-curl -sf "$API_URL/v3/api-docs" | jq --arg url "$API_URL" '.servers = [{url: $url}]' > spec/openapi.json || fail "cannot read the spec"
+SPEC_URL="${SPEC_URL:-$API_URL/v3/api-docs}"
+if [[ -f "$SPEC_URL" ]]; then cat "$SPEC_URL"; else curl -sf "$SPEC_URL"; fi \
+  | jq --arg url "$API_URL" '.servers = [{url: $url}]' > spec/openapi.json || fail "cannot read the spec from $SPEC_URL"
 cp "$KIT/config/test-environment.md" spec/
 cp "$KIT/config/context.md" .testmuai/
 
@@ -92,7 +94,13 @@ cp "$KIT/config/context.md" .testmuai/
 write_test_values() {
   psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 -v user_id="$TEST_USER_ID" -f "$KIT/config/test-values.sql" \
     > .testmuai/variables/assurance.json || fail "cannot read test values from the database"
-  echo "      assurance.json: $(jq -c 'with_entries(.value |= .value)' .testmuai/variables/assurance.json)"
+  # Optional: an API token from the environment (a CI secret), added as the secret variable {{api_token}}.
+  if [[ -n "${API_TOKEN:-}" ]]; then
+    jq --arg t "$API_TOKEN" '. + {api_token: {value: $t, secret: true, description: "Token for the Authorization header."}}' \
+      .testmuai/variables/assurance.json > .testmuai/variables/tmp.json && mv .testmuai/variables/tmp.json .testmuai/variables/assurance.json
+  fi
+  # Print the values, with secrets masked.
+  echo "      assurance.json: $(jq -c 'with_entries(.value |= (if .secret then "***" else .value end))' .testmuai/variables/assurance.json)"
 }
 
 if [[ "$MODE" == "full" ]]; then
