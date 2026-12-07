@@ -1,6 +1,11 @@
 """Create and seed the pilot availability DB (deterministic, fixed dates).
 
 Usage: python3 app/seed.py [db_path]
+
+setup_db.py imports kitchen_rows() and bath_rows() from here to fill the Postgres slot table.
+Dates are FIXED (from 2026-11-01), so results are repeatable. The special days below give the
+tests every case to find: a day with no slots, full days, an all-open day, overbooking
+(booked > capacity) and a slot with no advisor.
 """
 import datetime as dt
 import os

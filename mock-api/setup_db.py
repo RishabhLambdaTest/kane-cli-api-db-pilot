@@ -6,6 +6,14 @@ Creates database kane_pilot, its tables and seed data, and a read-only login
 pilot_reader (SELECT only, read-only transactions) that the API and the pipeline use.
 This stands in for the customer's existing database: the pipeline never creates,
 seeds or writes to it, it only reads.
+
+Run once on a laptop (README), or on every CI run against the empty Postgres container
+(.github/workflows/pipeline.yml). Connects as an admin user to build things; afterwards
+everything else (API, pipeline, db_check.py) connects only as the read-only pilot_reader.
+
+Tables:  division → market → product (active or not) → slot (date, time, capacity, booked,
+advisor_assigned). Slot rows come from seed.py: about 120 days from 1 Nov 2026 with a few
+special days (full, no slots, over capacity, no advisor) so every status shows up in tests.
 """
 import argparse
 import os
@@ -99,6 +107,8 @@ INSERT INTO market VALUES (1, 'MKE', 'America/Chicago'), (3, 'BMT', 'America/Chi
 INSERT INTO product VALUES (1, 'WINDOWS', TRUE), (3, 'KITCHEN', TRUE), (3, 'D3_BATH', TRUE), (3, 'ROOFING', FALSE);
 INSERT INTO slot (division_id, market_code, product_code, slot_date, slot_time, capacity, booked, advisor_assigned) VALUES
 {inserts};
+-- Lock it down: pilot_reader may connect and SELECT, nothing else, and every
+-- transaction it opens is read-only even if someone tries to write.
 REVOKE ALL ON DATABASE {DB} FROM PUBLIC;
 GRANT CONNECT ON DATABASE {DB} TO {READER};
 GRANT USAGE ON SCHEMA public TO {READER};

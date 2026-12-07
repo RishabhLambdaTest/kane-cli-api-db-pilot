@@ -2,6 +2,18 @@
 -- run_pipeline.sh runs:  psql "$DB_URL" -v user_id=... -f config/test-values.sql > .testmuai/variables/assurance.json
 -- Each value has the shape KaneCLI reads: {"value": "...", "secret": false, "description": "..."}.
 -- For another API, change the queries below to fit your tables; keep the variable names the tests use.
+--
+-- Why from the database: the tests never contain hard-coded ids or dates. Each run asks the DB for
+-- values that are true right now (e.g. "the first date from today with an open slot"), so the
+-- same tests keep working as the data changes. These are INPUTS only: expected answers are
+-- worked out separately by db_check.py after the run.
+--
+-- What each block picks:
+--   slotted    → the main happy-path product (division / market / product with the most slots)
+--   empty      → an active product with no slots          → API should return 200, empty days
+--   inactive   → an inactive product                      → API should return 400 / 1005
+--   first_open → first date from today with an open slot  → from_date
+--   plus an unknown division (MAX+1) and an unknown market ('ZZZ') → API should return 404 / 1004
 
 \pset tuples_only on
 \pset format unaligned

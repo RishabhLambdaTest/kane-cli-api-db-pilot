@@ -10,6 +10,37 @@ SQL, and compares every field. Writes <out_dir>/db-validation.json and
 DB_URL is a read-only Postgres URL (postgresql://user@host:5432/db); the password comes
 from PGPASSWORD. Queries run through `psql`; nothing is ever written to the database.
 For another API, change the SQL in the "Expected answer" section to fit your tables.
+
+HOW IT WORKS
+                                                          ┌──────────────────────────┐
+  evidence pack (zip, written by kane-cli)                │ database (read-only)     │
+  └─ tests/<test>/logs/N-actions.ndjson                   └────────────┬─────────────┘
+       one line per action; the API call is                            │
+       the line with "action_type": "api"                              │
+            │                                                          │
+            ▼                                                          ▼
+  api_calls()  → for each call: URL asked, status, body   check_call() → same question,
+            │                                                  asked of the DB with SQL
+            └───────────────────────► compare field by field ◄─────────┘
+                                             │
+                                   MATCH / MISMATCH / N/A per call
+                                             │
+                     report() → reports/db-validation.json + db-validation-report.html
+
+  Nothing is prepared in advance: the expected answer for every call is worked out from the
+  database at check time, using the call's own URL (divisionId, marketCode, productCode, dates)
+  and its own timestamp (to know what "today" was for the market when the call was made).
+
+VERDICTS PER CALL
+  MATCH     the API and the database agree on every field compared
+  MISMATCH  at least one field differs (or the API answered something the DB cannot back up)
+  N/A       nothing in the database to compare against, e.g. a 400 for a bad header or a
+            badly formatted parameter: the API rejects it before it ever reads the database
+
+OVERALL
+  VALIDATED            no MISMATCH and at least one MATCH        → exit 0
+  NOT VALIDATED        one or more MISMATCH                      → exit 1
+  NOTHING TO VALIDATE  no call could be compared                 → exit 1
 """
 import datetime as dt
 import hashlib
@@ -24,18 +55,26 @@ import zipfile
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
+# Only calls to this endpoint are checked; anything else in the evidence pack is ignored.
 ENDPOINT = "/api/v1/availability/forward-look"
 
 
 # ---------- database (read-only, through psql) ----------
 
 def lit(v):
+    """Turn a Python value into a safe SQL literal: numbers as-is, text quoted with ' doubled."""
     if isinstance(v, int) and not isinstance(v, bool):
         return str(v)
     return "'" + str(v).replace("'", "''") + "'"
 
 
 def query(db_url, sql, *params):
+    """Run one read-only SELECT through the psql command and return the rows as tuples.
+
+    `?` in the SQL is replaced, in order, by the params (quoted by lit()). psql wraps the result
+    in json_agg so it comes back as one JSON array, which is easy to parse reliably. The password
+    comes from PGPASSWORD in the environment, never from the command line.
+    """
     parts = sql.split("?")
     sql = parts[0] + "".join(lit(p) + rest for p, rest in zip(params, parts[1:]))
     psql = os.environ.get("PSQL_BIN") or shutil.which("psql") or "/opt/homebrew/opt/postgresql@16/bin/psql"
@@ -55,7 +94,15 @@ def one(db_url, sql, *params):
 # ---------- KaneCLI evidence pack ----------
 
 def api_calls(pack):
-    """Every API call in the pack: test title and status, request URL, response, call time."""
+    """Every API call in the pack: test title and status, request URL, response, call time.
+
+    The .evidence file is a zip. For each test folder in it:
+      tests/<id>/test.md               → the test title (its "# " heading)
+      tests/<id>/result.yaml           → passed / failed
+      tests/<id>/logs/N-actions.ndjson → every action kane-cli took, one JSON object per line.
+    An API call is a line with "action_type": "api". Its "output_value" is a JSON string holding
+    status, headers, time, request_sent {method, url, headers} and response_body.
+    """
     z = zipfile.ZipFile(pack)
     names = z.namelist()
     calls = []
@@ -85,6 +132,13 @@ def api_calls(pack):
 
 # ---------- expected answer from the database, compared field by field ----------
 
+# The expected answer, built from the raw slot rows with the same business rules the API uses:
+#   no advisor assigned     → noAdvisor,    0 openings
+#   booked > capacity       → overCapacity, 0 openings
+#   booked = capacity       → full,         0 openings
+#   otherwise               → open,         capacity - booked openings
+# The ? marks are filled from the URL recorded in the evidence pack, so the database is asked
+# exactly the question the API was asked.
 SLOT_SQL = """SELECT slot_date, slot_time,
   CASE WHEN NOT advisor_assigned THEN 'noAdvisor'
        WHEN booked > capacity      THEN 'overCapacity'
@@ -97,6 +151,17 @@ ORDER BY slot_date, slot_time"""
 
 
 def check_call(db, call):
+    """Work out from the database what this one API call should have returned, and compare.
+
+    Three paths, depending on what the API answered:
+      A. 400/404 with code 1004 or 1005  → was that error right? Check the division, market and
+                                            product really are missing / inactive in the DB.
+      B. any other non-200 (bad header, bad format, missing parameter) → N/A: the API rejected
+                                            the input before reading the DB, nothing to compare.
+      C. 200 with a body                 → rebuild the whole answer from the slot table and compare
+                                            every day and every slot, field by field.
+    """
+    # The question the API was asked, taken from the recorded URL, e.g. divisionId=3&marketCode=BMT
     q = {k: v[0] for k, v in parse_qs(urlparse(call["url"] or "").query, keep_blank_values=True).items()}
     body, status = call["response_body"], call["http_status"]
     res = {"verdict": "N/A", "reason": "", "checks": [], "sql": []}
@@ -105,6 +170,7 @@ def check_call(db, call):
     def check(field, expected, actual):
         checks.append({"field": field, "db": expected, "api": actual, "ok": expected == actual})
 
+    # No response at all (timeout, connection refused): nothing to compare.
     if status is None:
         res["reason"] = f"no response captured ({call.get('error') or 'request failed'})"
         return res
@@ -115,6 +181,8 @@ def check_call(db, call):
     market, product = q.get("marketCode"), q.get("productCode")
     err = body["errors"][0] if isinstance(body, dict) and body.get("errors") else None
 
+    # ── Path A: the API said "not found" or "inactive product". Does the database agree? ──
+    # (A 1005 about the X-LP-User-Id header is a header problem, not data, so it goes to path B.)
     if status in (400, 404) and err and err.get("code") in (1004, 1005) and "X-LP-User-Id" not in (err.get("message") or ""):
         div_ok = division is not None and one(db, "SELECT 1 FROM division WHERE division_id = ?", division)
         mk_ok = div_ok and one(db, "SELECT 1 FROM market WHERE division_id = ? AND market_code = ?", division, market)
@@ -135,6 +203,7 @@ def check_call(db, call):
         res["reason"] = why
         return res
 
+    # ── Path B: input rejected before the database was read → N/A ──
     if status != 200:
         res["reason"] = f"HTTP {status}: rejected as invalid input ({(err or {}).get('message', '')}); the database is not read"
         return res
@@ -142,6 +211,7 @@ def check_call(db, call):
         res["verdict"], res["reason"] = "MISMATCH", "HTTP 200 without a JSON body"
         return res
 
+    # ── Path C: a 200 answer. First, should the API have been able to answer at all? ──
     mk = one(db, "SELECT time_zone FROM market WHERE division_id = ? AND market_code = ?", division, market)
     pr = one(db, "SELECT active FROM product WHERE division_id = ? AND product_code = ?", division, product)
     if not mk or not pr or not pr[0]:
@@ -149,6 +219,9 @@ def check_call(db, call):
         res["verdict"], res["reason"] = "MISMATCH", "the API answered 200 for a request the database cannot serve"
         return res
 
+    # Which dates should the answer cover? Use the moment the call was MADE (from the evidence),
+    # not now, converted to the market's time zone: that gives the "today" the API saw.
+    # fromDate defaults to that day; the window is dayCount days long (12 by default).
     at = dt.datetime.now(dt.timezone.utc)
     if call.get("called_at"):
         try:
@@ -160,17 +233,22 @@ def check_call(db, call):
     to_date = from_date + dt.timedelta(days=int(q.get("dayCount") or 12) - 1)
     only_open = (q.get("onlyOpen") or "false").lower() == "true"
 
+    # Header fields of the answer: echoed parameters and the dates.
     check("divisionId", division, body.get("divisionId"))
     check("marketCode", market, body.get("marketCode"))
     check("productCode", product, body.get("productCode"))
     check("fromDate", from_date.isoformat(), body.get("fromDate"))
     check("marketToday", market_today.isoformat(), body.get("marketToday"))
 
+    # Run SLOT_SQL for the same product and date window, and group the rows by day.
     params = (division, market, product, from_date.isoformat(), to_date.isoformat())
     res["sql"].append(SLOT_SQL.replace("?", "{}").format(*[lit(p) for p in params]))
     db_days = {}
     for d, t, st, op in query(db, SLOT_SQL, *params):
         db_days.setdefault(str(d), []).append({"slotTime": t, "status": st, "openings": op})
+    # Compare day by day, then slot by slot:
+    #   the set of days · totalSlots · openSlots · the slot times · each slot's status and openings
+    # (with onlyOpen=true the API lists only open slots, so only those are expected).
     api_days = {d.get("date"): d for d in body.get("days") or []}
     check("days returned", sorted(db_days), sorted(api_days))
     for d in sorted(set(db_days) & set(api_days)):
@@ -191,6 +269,8 @@ def check_call(db, call):
 
 
 # ---------- report ----------
+# Writes reports/db-validation-report.html: verdict and counts at the top, then one card per API
+# call (mismatches first) with the field-by-field table, the SQL used, and the raw API response.
 
 CSS = """:root{--bg:#f7f8fa;--card:#fff;--ink:#1d2430;--mute:#667085;--line:#e4e7ec;--ok:#067647;--okbg:#ecfdf3;--bad:#b42318;--badbg:#fef3f2;--nabg:#f2f4f7}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif}
@@ -244,10 +324,15 @@ def report(out_dir, summary, results, values):
 
 
 def main(db_url, values_path, out_dir, *packs):
+    """Check every recorded API call in every pack, then write the JSON and HTML reports."""
+    # Hide the password if one was put in the URL, before it is printed in the report.
     db_name = re.sub(r"://([^:@/]+):[^@]*@", r"://\1@", db_url)
+    # Fingerprint of the slot table (row count + checksum) at check time. If the data changes
+    # between two runs, the checksum changes too, which explains why results might differ.
     rows = query(db_url, "SELECT slot_date, slot_time, capacity, booked, advisor_assigned FROM slot "
                          "ORDER BY division_id, market_code, product_code, slot_date, slot_time")
     checksum = hashlib.sha256("\n".join("|".join(map(str, r)) for r in rows).encode()).hexdigest()[:16]
+    # The core loop: every API call, one at a time → check_call() → MATCH / MISMATCH / N/A.
     results = []
     for pack in packs:
         for c in api_calls(pack):
@@ -260,7 +345,9 @@ def main(db_url, values_path, out_dir, *packs):
                "mismatch": sum(r["verdict"] == "MISMATCH" for r in results),
                "not_db_backed": sum(r["verdict"] == "N/A" for r in results),
                "fields_compared": sum(len(r["checks"]) for r in results)}
+    # Any mismatch fails the whole check; otherwise at least one match is needed to pass.
     summary["verdict"] = ("NOT VALIDATED" if summary["mismatch"] else "VALIDATED" if summary["match"] else "NOTHING TO VALIDATE")
+    # assurance.json is only shown in the report (which inputs this run used); it is not compared.
     values = {}
     if os.path.exists(values_path):
         with open(values_path) as fh:

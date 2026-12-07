@@ -1,3 +1,14 @@
+# Runs run_pipeline.sh on a fresh GitHub machine, started by hand from the Actions tab.
+#
+#   GitHub machine (ubuntu-latest, new and empty every run)
+#     ├─ Postgres 16 container        → setup_db.py fills it with the demo data (stands in for the customer DB)
+#     ├─ psql, jq, kane-cli installed → nothing survives between runs, so this happens every time
+#     ├─ kane-cli login               → secrets LT_USERNAME / LT_ACCESS_KEY, vars KANE_PROJECT_ID / KANE_FOLDER_ID
+#     ├─ ./run_pipeline.sh full|run   → the same script you run locally (it starts the demo API itself)
+#     └─ results kept as artifacts    → pipeline-results (evidence + reports), designed-tests (for "run" mode)
+#
+# "run" mode has no runs/ folder from earlier (the machine is new), so it first downloads the tests
+# from the latest "full" run's designed-tests artifact.
 name: kane-cli API + DB pipeline
 
 on:
@@ -9,10 +20,12 @@ on:
         options: [full, run]
         default: full
 
+# actions: read lets "run" mode download the designed-tests artifact from an earlier run.
 permissions:
   contents: read
   actions: read
 
+# One pipeline at a time: two runs in parallel would share the kane-cli project.
 concurrency:
   group: kane-pipeline
   cancel-in-progress: false
@@ -29,6 +42,7 @@ jobs:
       PGPASSWORD: pilot_reader
       LOCAL_API: "1"
 
+    # An empty Postgres 16 server reachable on localhost:5432 (admin user postgres/postgres).
     services:
       postgres:
         image: postgres:16
@@ -50,6 +64,7 @@ jobs:
         with:
           node-version: "22"
 
+      # psql: talks to the DB · jq: reads JSON in the script · rsync: copies tests in "run" mode
       - name: Install tools (psql, jq, kane-cli)
         run: |
           sudo apt-get update -qq
@@ -66,6 +81,8 @@ jobs:
             --project-id "${{ vars.KANE_PROJECT_ID }}" --folder-id "${{ vars.KANE_FOLDER_ID }}" < /dev/null
           kane-cli whoami
 
+      # Connects as the admin user to create kane_pilot, the tables, the seed rows and the
+      # read-only pilot_reader. After this, everything connects as pilot_reader only.
       - name: Create the demo database (stands in for the customer's DB)
         env:
           PGHOST: localhost
@@ -84,9 +101,11 @@ jobs:
           gh run download "$RUN_ID" -n designed-tests -D /tmp/designed
           mkdir -p runs && tar xzf /tmp/designed/designed-tests.tgz -C runs
 
+      # Steps 1-7 of run_pipeline.sh. The job fails if a test fails or the DB check is NOT VALIDATED.
       - name: Run the pipeline
         run: ./run_pipeline.sh "$MODE"
 
+      # Save the designed *_test.md files (without evidence) so a later "run" can reuse them.
       - name: Keep the designed tests for later 'run' mode
         if: success() && env.MODE == 'full'
         run: |
@@ -100,6 +119,7 @@ jobs:
           path: designed-tests.tgz
           retention-days: 90
 
+      # Writes test counts and the DB verdict onto the run's summary page.
       - name: Summary
         if: always()
         run: |
@@ -113,6 +133,8 @@ jobs:
             echo "Download the **pipeline-results** artifact for the evidence pack and db-validation-report.html."
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Everything from this run, even when it failed: evidence pack, reports, logs.
+      # include-hidden-files is needed because the evidence lives in .testmuai/.
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -3,6 +3,22 @@
 Usage: python3 app/server.py [--port 8085] [--db-url postgresql://pilot_reader@localhost:5432/kane_pilot]
 Set PILOT_BUG=stale_openings to make the API drift from the DB on 2026-12-14
 (used to prove the DB comparison catches a real mismatch).
+
+DEMO ONLY. This stands in for the customer's real API so the pilot can run on one laptop.
+For a real customer, set LOCAL_API=0 in config/pilot.env and API_URL to their server;
+this file is then not used at all.
+
+What a request goes through (forward_look below):
+  1. X-LP-User-Id header present and a positive integer?        else 400 / 1005
+  2. divisionId, marketCode, productCode present?                else 400 / 1002
+  3. every parameter well formed (numbers, codes, dates)?        else 400 / 1001
+  4. division exists? market exists for it?                      else 404 / 1004
+  5. product exists and is active?                               else 400 / 1005
+  6. read the slots for the date window and turn each row into status + openings
+     (noAdvisor / overCapacity / full / open), grouped by day   → 200 with the JSON body
+Steps 1-3 never touch the database, which is why db_check.py marks those answers N/A.
+
+Endpoints: GET /api/v1/availability/forward-look · /v3/api-docs (the spec) · /health
 """
 import argparse
 import datetime as dt
@@ -17,6 +33,7 @@ from zoneinfo import ZoneInfo
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+# Same tiny read-only psql helper as db_check.py: `?` placeholders, results back as JSON.
 class Db:
     """Read-only queries through psql; `?` placeholders become quoted literals."""
     def __init__(self, url):
@@ -52,6 +69,8 @@ class ApiError(Exception):
         self.status, self.code, self.message = status, code, message
 
 
+# The business rule: what a customer sees for one slot. db_check.py's SLOT_SQL writes the same
+# rule in SQL, independently, so a bug here shows up as a MISMATCH there.
 def slot_view(capacity, booked, advisor):
     if not advisor:
         return "noAdvisor", 0
@@ -104,6 +123,7 @@ def forward_look(headers, qs):
     if not pr or not pr[0]:
         raise ApiError(400, 1005, "Invalid request: Unknown or inactive product for division")
 
+    # "Today" in the market's own time zone; fromDate defaults to it. Window = dayCount days.
     market_today = dt.datetime.now(ZoneInfo(mk[0])).date()
     if "fromDate" in q:
         try:
@@ -124,10 +144,13 @@ def forward_look(headers, qs):
     for d, t, cap, booked, adv in rows:
         d = str(d)
         status, openings = slot_view(cap, booked, adv)
+        # Deliberate demo bug (PILOT_BUG=stale_openings): one extra opening on 14 Dec,
+        # to show that db_check.py catches an API that disagrees with its database.
         if BUG == "stale_openings" and d == "2026-12-14" and status == "open":
             openings += 1
         days.setdefault(d, []).append({"slotTime": t, "status": status, "openings": openings})
 
+    # Per day: openSlots counts open slots, totalSlots counts all; onlyOpen=true hides the rest.
     out_days = []
     for d, slots in days.items():
         open_n = sum(1 for s in slots if s["status"] == "open")
