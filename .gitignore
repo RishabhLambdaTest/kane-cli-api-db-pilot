@@ -1,0 +1,5 @@
+runs/
+*.evidence
+testrun.ndjson
+.DS_Store
+__pycache__/

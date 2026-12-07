@@ -1,0 +1,296 @@
+{
+  "openapi": "3.0.1",
+  "info": {
+    "title": "ORBT-AVAILABILITY-API",
+    "description": "REST API documentation for orbt-availability-api",
+    "contact": {
+      "name": "Renuity ORBT Team",
+      "url": "https://www.renuityhome.com",
+      "email": "orbt-dev@renuity.com"
+    },
+    "license": {
+      "name": "Proprietary",
+      "url": "https://www.renuityhome.com"
+    },
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8085",
+      "description": "Generated server url"
+    }
+  ],
+  "paths": {
+    "/api/v1/availability/forward-look": {
+      "get": {
+        "tags": [
+          "Availability"
+        ],
+        "summary": "Find product-bookable times across dates",
+        "description": "openSlots and totalSlots are calculated before onlyOpen filtering. Only LP-configured calendar slots are returned; dates use the market time zone.",
+        "operationId": "getForwardLook",
+        "parameters": [
+          {
+            "name": "X-LP-User-Id",
+            "in": "header",
+            "description": "LP user ID asserted by the authenticated LP backend through APIM; logging only.",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "exclusiveMinimum": true,
+              "type": "integer",
+              "format": "int64"
+            },
+            "example": 12345
+          },
+          {
+            "name": "divisionId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "maximum": 32767,
+              "minimum": 0,
+              "exclusiveMinimum": true,
+              "type": "integer",
+              "format": "int32"
+            },
+            "example": 3
+          },
+          {
+            "name": "marketCode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "maxLength": 20,
+              "minLength": 0,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "type": "string"
+            },
+            "example": "BMT"
+          },
+          {
+            "name": "productCode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "maxLength": 20,
+              "minLength": 0,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "type": "string"
+            },
+            "example": "KITCHEN"
+          },
+          {
+            "name": "fromDate",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            },
+            "example": "2026-11-13"
+          },
+          {
+            "name": "dayCount",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "maximum": 14,
+              "minimum": 0,
+              "exclusiveMinimum": true,
+              "type": "integer",
+              "format": "int32",
+              "default": 12
+            }
+          },
+          {
+            "name": "onlyOpen",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "leadId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "exclusiveMinimum": true,
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Calculated availability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardLookResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameters or unmapped requested product",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrors"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown division, market or detail slot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrors"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrors"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Required inputs unavailable or assignment search limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrors"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApiErrors": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApiError"
+            }
+          }
+        },
+        "description": "Collection of ApiError responses."
+      },
+      "Slot": {
+        "type": "object",
+        "properties": {
+          "slotTime": {
+            "type": "string"
+          },
+          "openings": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "full",
+              "overCapacity",
+              "noAdvisor"
+            ]
+          }
+        }
+      },
+      "Day": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date"
+          },
+          "openSlots": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "totalSlots": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "slots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Slot"
+            }
+          }
+        }
+      },
+      "ForwardLookResponse": {
+        "type": "object",
+        "properties": {
+          "divisionId": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "marketCode": {
+            "type": "string"
+          },
+          "productCode": {
+            "type": "string"
+          },
+          "fromDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "marketToday": {
+            "type": "string",
+            "format": "date"
+          },
+          "days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Day"
+            }
+          },
+          "asOf": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ApiError": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "Custom error message describing the reason for the error."
+          },
+          "code": {
+            "type": "integer",
+            "description": "Internal error code",
+            "format": "int32"
+          }
+        },
+        "description": "Encapsulates a single error in a response."
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Availability",
+      "description": "Shared rep-slot capacity and product-specific assignment"
+    }
+  ]
+}

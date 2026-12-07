@@ -1,0 +1,122 @@
+name: kane-cli API + DB pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "full = design tests from the spec, then run them; run = re-run the tests from the last full run"
+        type: choice
+        options: [full, run]
+        default: full
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: kane-pipeline
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MODE: ${{ inputs.mode || 'full' }}
+      # Demo database. For a customer: point DB_URL at their read-only user,
+      # put the password in a PGPASSWORD secret, and set LOCAL_API=0 + API_URL.
+      DB_URL: postgresql://pilot_reader@localhost:5432/kane_pilot
+      PGPASSWORD: pilot_reader
+      LOCAL_API: "1"
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install tools (psql, jq, kane-cli)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client jq rsync
+          npm install -g @testmuai/kane-cli@0.10.4
+          kane-cli --version
+
+      - name: Log in to kane-cli
+        env:
+          LT_USERNAME: ${{ secrets.LT_USERNAME }}
+          LT_ACCESS_KEY: ${{ secrets.LT_ACCESS_KEY }}
+        run: |
+          kane-cli login --username "$LT_USERNAME" --access-key "$LT_ACCESS_KEY" \
+            --project-id "${{ vars.KANE_PROJECT_ID }}" --folder-id "${{ vars.KANE_FOLDER_ID }}" < /dev/null
+          kane-cli whoami
+
+      - name: Create the demo database (stands in for the customer's DB)
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: python3 mock-api/setup_db.py --psql "$(which psql)"
+
+      - name: Fetch tests from the last full run
+        if: env.MODE == 'run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID="$(gh api "repos/${{ github.repository }}/actions/artifacts?name=designed-tests&per_page=1" \
+            --jq '.artifacts[0].workflow_run.id')"
+          [[ -n "$RUN_ID" && "$RUN_ID" != "null" ]] || { echo "No full run yet: run the workflow with mode=full first"; exit 1; }
+          gh run download "$RUN_ID" -n designed-tests -D /tmp/designed
+          mkdir -p runs && tar xzf /tmp/designed/designed-tests.tgz -C runs
+
+      - name: Run the pipeline
+        run: ./run_pipeline.sh "$MODE"
+
+      - name: Keep the designed tests for later 'run' mode
+        if: success() && env.MODE == 'full'
+        run: |
+          DIR="$(ls -d runs/*-full | tail -1)"
+          tar czf designed-tests.tgz -C runs --exclude evidence "$(basename "$DIR")/.testmuai"
+
+      - uses: actions/upload-artifact@v4
+        if: success() && env.MODE == 'full'
+        with:
+          name: designed-tests
+          path: designed-tests.tgz
+          retention-days: 90
+
+      - name: Summary
+        if: always()
+        run: |
+          DIR="$(ls -d runs/*-"$MODE" 2>/dev/null | tail -1)"
+          [[ -n "$DIR" ]] || exit 0
+          {
+            echo "## kane-cli API + DB pipeline ($MODE)"
+            jq -r 'select(.type == "testrun_summary") | "**Tests:** \(.totals.passed) passed, \(.totals.failed) failed, \(.totals.broken) broken of \(.totals.tests)"' "$DIR/reports/testrun.ndjson" 2>/dev/null
+            [[ -f "$DIR/reports/db-validation.json" ]] && jq -r '.summary | "**DB check:** \(.verdict): \(.match) match, \(.mismatch) mismatch, \(.not_db_backed) N/A of \(.calls) calls (\(.fields_compared) fields)"' "$DIR/reports/db-validation.json"
+            echo
+            echo "Download the **pipeline-results** artifact for the evidence pack and db-validation-report.html."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pipeline-results
+          path: runs/
+          include-hidden-files: true
+          retention-days: 30
